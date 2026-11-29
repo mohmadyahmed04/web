@@ -1,0 +1,38 @@
+// SUB ZERO X OS — SQLite Database Client (Node 22 native node:sqlite)
+// Persists cleanly to ./data/subzerox.db with auto-migration & idempotent seeding.
+
+import fs from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { SQLITE_SCHEMA } from "./schema";
+import { seedIfNeeded } from "./seed";
+
+const globalForDb = globalThis as unknown as {
+  __subzeroxDb?: DatabaseSync;
+};
+
+export function getDb(): DatabaseSync {
+  if (globalForDb.__subzeroxDb) {
+    return globalForDb.__subzeroxDb;
+  }
+
+  const dbPath = process.env.DATABASE_PATH
+    ? path.resolve(process.cwd(), process.env.DATABASE_PATH)
+    : path.join(process.cwd(), "data", "subzerox.db");
+
+  const dir = path.dirname(dbPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  const db = new DatabaseSync(dbPath);
+  db.exec(SQLITE_SCHEMA);
+  seedIfNeeded(db);
+
+  globalForDb.__subzeroxDb = db;
+  return db;
+}
+
+export function newId(prefix: string): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
