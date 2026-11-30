@@ -16,13 +16,20 @@ export function getDb(): DatabaseSync {
     return globalForDb.__subzeroxDb;
   }
 
-  const dbPath = process.env.DATABASE_PATH
-    ? path.resolve(process.cwd(), process.env.DATABASE_PATH)
+  let dbPath = process.env.VERCEL
+    ? "/tmp/subzerox.db"
+    : process.env.DATABASE_PATH
+    ? path.resolve(/*turbopackIgnore: true*/ process.cwd(), process.env.DATABASE_PATH)
     : path.join(process.cwd(), "data", "subzerox.db");
 
-  const dir = path.dirname(dbPath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+  try {
+    const dir = path.dirname(dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  } catch {
+    // Fallback for read-only serverless environments
+    dbPath = "/tmp/subzerox.db";
   }
 
   const db = new DatabaseSync(dbPath);
