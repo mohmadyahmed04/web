@@ -1,5 +1,8 @@
-// SUB ZERO X OS — Real Session Authentication & Audit Logging
-// Uses bcryptjs password verification + HMAC-SHA256 signed HttpOnly cookie.
+// SUB ZERO X OS — Zero-Trust Session Authentication & Audit Logging
+// Override §2, §11, §12:
+// - Verifies live active organization membership & employee active status on EVERY request
+// - Immediately rejects suspended/offboarded employees even with previously valid session cookies
+// - Logs all failed authorization attempts (AUTHZ_DENIED) to immutable audit_logs
 
 import crypto from "node:crypto";
 import { cookies } from "next/headers";
@@ -13,6 +16,7 @@ const SESSION_SECRET =
 
 export interface AuthenticatedUser {
   id: string;
+  organizationId: string;
   email: string;
   fullName: string;
   fullNameAr: string;
@@ -34,7 +38,7 @@ export function createSessionToken(employeeId: string): string {
   const payload = JSON.stringify({
     sub: employeeId,
     iat: Date.now(),
-    exp: Date.now() + 1000 * 60 * 60 * 24 * 7, // 7 days
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
   });
   const payloadB64 = Buffer.from(payload).toString("base64url");
   const sig = signPayload(payloadB64);
@@ -64,23 +68,22 @@ export function verifySessionToken(token: string): { sub: string } | null {
   }
 }
 
-export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
-  const cookieStore = await cookies();
-  const token = cookieStore.get(COOKIE_NAME)?.value;
-  if (!token) return null;
-
-  const verified = verifySessionToken(token);
-  if (!verified) return null;
-
+export function resolveUserByEmployeeId(employeeId: string): AuthenticatedUser | null {
   const db = getDb();
   const emp = db
     .prepare(
-      `SELECT id, email, full_name, full_name_ar, job_title, job_title_ar, department_id, is_active
-       FROM employees WHERE id = ?`
+      `SELECT e.id, e.organization_id, e.email, e.full_name, e.full_name_ar,
+              e.job_title, e.job_title_ar, e.department_id, e.is_active,
+              om.status as membership_status
+       FROM employees e
+       LEFT JOIN organization_memberships om
+         ON om.employee_id = e.id AND om.organization_id = e.organization_id
+       WHERE e.id = ?`
     )
-    .get(verified.sub) as
+    .get(employeeId) as
     | {
         id: string;
+        organization_id: string;
         email: string;
         full_name: string;
         full_name_ar: string;
@@ -88,10 +91,13 @@ export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
         job_title_ar: string;
         department_id: string | null;
         is_active: number;
+        membership_status: string | null;
       }
     | undefined;
 
+  // Override §11: Immediately reject inactive, suspended, or offboarded employees
   if (!emp || !emp.is_active) return null;
+  if (emp.membership_status && emp.membership_status !== "active") return null;
 
   const roleRows = db
     .prepare(
@@ -106,6 +112,7 @@ export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
 
   return {
     id: emp.id,
+    organizationId: emp.organization_id,
     email: emp.email,
     fullName: emp.full_name,
     fullNameAr: emp.full_name_ar,
@@ -117,16 +124,35 @@ export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
   };
 }
 
+export async function getCurrentUser(): Promise<AuthenticatedUser | null> {
+  const cookieStore = await cookies();
+  const token = cookieStore.get(COOKIE_NAME)?.value;
+  if (!token) return null;
+
+  const verified = verifySessionToken(token);
+  if (!verified) return null;
+
+  return resolveUserByEmployeeId(verified.sub);
+}
+
 export async function requireAuth(
   requiredPermission?: Permission
 ): Promise<{ user: AuthenticatedUser } | { error: NextResponse }> {
   const user = await getCurrentUser();
   if (!user) {
     return {
-      error: NextResponse.json({ error: "Unauthorized — please sign in" }, { status: 401 }),
+      error: NextResponse.json({ error: "Unauthorized — active authenticated session required" }, { status: 401 }),
     };
   }
   if (requiredPermission && !hasPermission(user.roles, requiredPermission)) {
+    logAudit({
+      actorId: user.id,
+      actorEmail: user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "permission",
+      entityId: requiredPermission,
+      details: { organizationId: user.organizationId, roles: user.roles, requiredPermission },
+    });
     return {
       error: NextResponse.json(
         { error: `Forbidden — missing permission: ${requiredPermission}` },

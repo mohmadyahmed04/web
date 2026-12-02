@@ -4,19 +4,32 @@ import { requireAuth, logAudit } from "@/lib/auth/session";
 import { computeBusinessHealth, computeFinancialSummary, safeDivide } from "@/lib/engines/kpi-engine";
 import { computeWeightedOpenValue } from "@/lib/engines/crm-engine";
 
+import { hasPermission } from "@/lib/auth/rbac";
+
 export async function GET() {
-  const auth = await requireAuth();
+  const auth = await requireAuth("executive.view");
   if ("error" in auth) return auth.error;
 
+  const canViewDebt = hasPermission(auth.user.roles, "finance.view_debt");
   const db = getDb();
-  const org = db.prepare("SELECT * FROM organizations LIMIT 1").get() as Record<string, unknown>;
+  const orgId = auth.user.organizationId;
+  const org = db.prepare("SELECT * FROM organizations WHERE id = ?").get(orgId) as Record<string, unknown> | undefined;
+  if (!org) {
+    return NextResponse.json({ error: "Organization not found" }, { status: 404 });
+  }
 
   const opps = db.prepare("SELECT * FROM opportunities").all() as Array<Record<string, unknown>>;
-  const expenses = db.prepare("SELECT * FROM expenses").all() as Array<{ amount_egp: number; classification: string }>;
+  const expenses = db
+    .prepare(
+      canViewDebt
+        ? "SELECT * FROM expenses"
+        : "SELECT * FROM expenses WHERE classification <> 'personal_debt'"
+    )
+    .all() as Array<{ amount_egp: number; classification: string }>;
   const kpis = db.prepare("SELECT * FROM kpi_definitions").all() as Array<Record<string, unknown>>;
-  const objectives = db.prepare("SELECT * FROM objectives").all() as Array<Record<string, unknown>>;
+  const objectives = db.prepare("SELECT * FROM objectives WHERE organization_id = ?").all(orgId) as Array<Record<string, unknown>>;
   const keyResults = db.prepare("SELECT * FROM key_results").all() as Array<Record<string, unknown>>;
-  const tasks = db.prepare("SELECT * FROM tasks").all() as Array<Record<string, unknown>>;
+  const tasks = db.prepare("SELECT * FROM tasks WHERE organization_id = ?").all(orgId) as Array<Record<string, unknown>>;
   const risks = db.prepare("SELECT * FROM risks WHERE status = 'open' ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END").all();
   const pendingDecisions = db.prepare("SELECT * FROM decisions WHERE status = 'pending' ORDER BY deadline ASC").all();
   const openDq = db.prepare("SELECT * FROM data_quality_issues WHERE status = 'open' ORDER BY CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END").all();

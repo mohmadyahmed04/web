@@ -135,9 +135,9 @@ describe("RBAC Permissions & Channel Security", () => {
     assert.equal(hasPermission(["general_employee"], "crm.view"), false);
   });
 
-  it("restricts private channel access properly", () => {
-    assert.equal(canAccessChannel(["ceo"], ["finance_employee"]), true);
-    assert.equal(canAccessChannel(["finance_employee"], ["ceo", "finance_employee"]), true);
-    assert.equal(canAccessChannel(["general_employee"], ["ceo", "finance_employee"]), false);
+  it("restricts private channel access strictly to explicit active members (even for CEO)", () => {
+    assert.equal(canAccessChannel(false, false), true);
+    assert.equal(canAccessChannel(true, true), true);
+    assert.equal(canAccessChannel(true, false), false);
   });
 });

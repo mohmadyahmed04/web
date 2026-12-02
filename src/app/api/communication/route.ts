@@ -3,12 +3,20 @@ import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
 import { canAccessChannel } from "@/lib/auth/rbac";
 
+function isMemberOfChannel(channelId: string, employeeId: string): boolean {
+  const db = getDb();
+  const row = db
+    .prepare("SELECT 1 as ok FROM channel_members WHERE channel_id = ? AND employee_id = ?")
+    .get(channelId, employeeId) as { ok: number } | undefined;
+  return Boolean(row?.ok);
+}
+
 export async function GET(req: Request) {
   const auth = await requireAuth("communication.use");
   if ("error" in auth) return auth.error;
 
   const { searchParams } = new URL(req.url);
-  const channelId = searchParams.get("channelId");
+  const requestedChannelId = searchParams.get("channelId");
 
   const db = getDb();
   const allChannels = db.prepare("SELECT * FROM channels ORDER BY id ASC").all() as Array<{
@@ -17,17 +25,30 @@ export async function GET(req: Request) {
     name: string;
     description: string;
     is_private: number;
-    allowed_roles_json: string;
   }>;
 
-  const authorizedChannels = allChannels.filter((c) => {
-    const allowed = JSON.parse(c.allowed_roles_json || "[]") as string[];
-    return canAccessChannel(auth.user.roles, allowed);
-  });
+  // Override §4 & §9: Private channels strictly require active channel_members membership (even for CEO!)
+  const authorizedChannels = allChannels.filter((c) =>
+    canAccessChannel(c.is_private === 1, isMemberOfChannel(c.id, auth.user.id))
+  );
 
-  const activeChannelId = channelId && authorizedChannels.some((c) => c.id === channelId)
-    ? channelId
-    : authorizedChannels[0]?.id;
+  // If caller explicitly requested a private channel they are NOT a member of -> 403 Forbidden!
+  if (requestedChannelId && !authorizedChannels.some((c) => c.id === requestedChannelId)) {
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "channel",
+      entityId: requestedChannelId,
+      details: { reason: "not_channel_member" },
+    });
+    return NextResponse.json(
+      { error: "Forbidden — active channel membership required" },
+      { status: 403 }
+    );
+  }
+
+  const activeChannelId = requestedChannelId || authorizedChannels[0]?.id;
 
   const messages = activeChannelId
     ? db
@@ -35,10 +56,10 @@ export async function GET(req: Request) {
           `SELECT m.*, e.full_name, e.full_name_ar, e.job_title_ar
            FROM messages m
            JOIN employees e ON e.id = m.sender_id
-           WHERE m.channel_id = ?
+           WHERE m.channel_id = ? AND e.organization_id = ?
            ORDER BY m.created_at ASC`
         )
-        .all(activeChannelId)
+        .all(activeChannelId, auth.user.organizationId)
     : [];
 
   return NextResponse.json({ channels: authorizedChannels, activeChannelId, messages });
@@ -51,14 +72,24 @@ export async function POST(req: Request) {
   const body = await req.json();
   const db = getDb();
 
-  // Verify channel authorization server-side
-  const ch = db.prepare("SELECT allowed_roles_json FROM channels WHERE id = ?").get(body.channel_id) as
-    | { allowed_roles_json: string }
-    | undefined;
+  const ch = db
+    .prepare("SELECT id, is_private FROM channels WHERE id = ?")
+    .get(body.channel_id) as { id: string; is_private: number } | undefined;
   if (!ch) return NextResponse.json({ error: "Channel not found" }, { status: 404 });
-  const allowed = JSON.parse(ch.allowed_roles_json || "[]") as string[];
-  if (!canAccessChannel(auth.user.roles, allowed)) {
-    return NextResponse.json({ error: "Forbidden — you do not have access to this channel" }, { status: 403 });
+
+  if (!canAccessChannel(ch.is_private === 1, isMemberOfChannel(ch.id, auth.user.id))) {
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "channel",
+      entityId: ch.id,
+      details: { action: "send_message" },
+    });
+    return NextResponse.json(
+      { error: "Forbidden — active channel membership required to post" },
+      { status: 403 }
+    );
   }
 
   const id = newId("msg");
@@ -67,7 +98,14 @@ export async function POST(req: Request) {
     VALUES (?, ?, ?, ?, ?, 0)
   `).run(id, body.channel_id, auth.user.id, body.parent_message_id || null, body.body);
 
-  logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "MESSAGE_SENT", entityType: "message", entityId: id, details: { channel_id: body.channel_id } });
+  logAudit({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "MESSAGE_SENT",
+    entityType: "message",
+    entityId: id,
+    details: { channel_id: body.channel_id },
+  });
   return NextResponse.json({ ok: true, id }, { status: 201 });
 }
 
@@ -77,27 +115,29 @@ export async function PATCH(req: Request) {
 
   const body = await req.json();
   const db = getDb();
-  const msg = db.prepare("SELECT * FROM messages WHERE id = ?").get(body.id) as
-    | { id: string; body: string; is_pinned: number }
-    | undefined;
+  const msg = db
+    .prepare("SELECT m.*, c.is_private FROM messages m JOIN channels c ON c.id = m.channel_id WHERE m.id = ?")
+    .get(body.id) as { id: string; channel_id: string; body: string; is_pinned: number; is_private: number } | undefined;
   if (!msg) return NextResponse.json({ error: "Message not found" }, { status: 404 });
+
+  if (!canAccessChannel(msg.is_private === 1, isMemberOfChannel(msg.channel_id, auth.user.id))) {
+    return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
 
   if (body.action === "toggle_pin") {
     db.prepare("UPDATE messages SET is_pinned = ? WHERE id = ?").run(msg.is_pinned ? 0 : 1, msg.id);
     return NextResponse.json({ ok: true });
   }
 
-  // Convert a message into a Task, Decision, or Knowledge Page!
   if (body.action === "convert_to_task") {
     const taskId = newId("task");
     const count = (db.prepare("SELECT COUNT(*) as c FROM tasks").get() as { c: number }).c;
     const code = `SZX-${String(count + 1).padStart(3, "0")}`;
     db.prepare(`
       INSERT INTO tasks (id, code, organization_id, project_id, objective_id, title, description, status, priority, assignee_id, reviewer_id, estimated_hours)
-      VALUES (?, ?, 'org-subzerox', 'proj-w1', 'obj-1', ?, ?, 'todo', 'medium', ?, 'emp-ceo', 2)
-    `).run(taskId, code, msg.body.slice(0, 90), `Converted from internal discussion: ${msg.body}`, auth.user.id);
+      VALUES (?, ?, ?, 'proj-w1', 'obj-1', ?, ?, 'todo', 'medium', ?, 'emp-ceo', 2)
+    `).run(taskId, code, auth.user.organizationId, msg.body.slice(0, 90), `Converted from internal discussion: ${msg.body}`, auth.user.id);
     db.prepare("UPDATE messages SET converted_entity_type = 'task', converted_entity_id = ? WHERE id = ?").run(code, msg.id);
-    logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "MESSAGE_CONVERTED_TO_TASK", entityType: "task", entityId: taskId });
     return NextResponse.json({ ok: true, entityType: "task", entityId: code });
   }
 
@@ -108,7 +148,6 @@ export async function PATCH(req: Request) {
       VALUES (?, ?, 'Operations', 'governance', ?, ?, 'emp-ceo', 'pending')
     `).run(decId, msg.body.slice(0, 90), msg.body, auth.user.id);
     db.prepare("UPDATE messages SET converted_entity_type = 'decision', converted_entity_id = ? WHERE id = ?").run(decId, msg.id);
-    logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "MESSAGE_CONVERTED_TO_DECISION", entityType: "decision", entityId: decId });
     return NextResponse.json({ ok: true, entityType: "decision", entityId: decId });
   }
 

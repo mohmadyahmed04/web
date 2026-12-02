@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
-import { hasPermission } from "@/lib/auth/rbac";
+import { canModifyUserRole, hasPermission } from "@/lib/auth/rbac";
 import { PHASE2_INTEGRATIONS } from "@/lib/integrations/adapter";
 
 export async function GET() {
@@ -9,25 +9,28 @@ export async function GET() {
   if ("error" in auth) return auth.error;
 
   const db = getDb();
-  const departments = db.prepare("SELECT * FROM departments ORDER BY id ASC").all();
+  const orgId = auth.user.organizationId;
+
+  const departments = db
+    .prepare("SELECT * FROM departments WHERE organization_id = ? ORDER BY id ASC")
+    .all(orgId);
+
+  // Never include password_hash or employee_compensation in general employee directory!
   const employees = db
     .prepare(
       `SELECT e.id, e.email, e.full_name, e.full_name_ar, e.job_title, e.job_title_ar,
               e.department_id, e.weekly_capacity_hours, e.availability_status, e.responsibilities, e.is_active
-       FROM employees e ORDER BY e.id ASC`
+       FROM employees e WHERE e.organization_id = ? ORDER BY e.id ASC`
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(orgId) as Array<Record<string, unknown>>;
 
   const empRoles = db
     .prepare("SELECT er.employee_id, r.id as role_id, r.name, r.name_ar FROM employee_roles er JOIN roles r ON r.id = er.role_id")
     .all() as Array<{ employee_id: string; role_id: string; name: string; name_ar: string }>;
 
-  const tasks = db.prepare("SELECT assignee_id, estimated_hours, actual_hours, status FROM tasks").all() as Array<{
-    assignee_id: string;
-    estimated_hours: number;
-    actual_hours: number;
-    status: string;
-  }>;
+  const tasks = db
+    .prepare("SELECT assignee_id, estimated_hours, actual_hours, status FROM tasks WHERE organization_id = ?")
+    .all(orgId) as Array<{ assignee_id: string; estimated_hours: number; actual_hours: number; status: string }>;
 
   const enrichedEmployees = employees.map((e) => {
     const myTasks = tasks.filter((t) => t.assignee_id === e.id && t.status !== "done" && t.status !== "cancelled");
@@ -43,9 +46,15 @@ export async function GET() {
   });
 
   const roles = db.prepare("SELECT * FROM roles").all();
-  const dataQualityIssues = db.prepare("SELECT * FROM data_quality_issues ORDER BY CASE status WHEN 'open' THEN 1 ELSE 2 END, CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END").all();
+  const dataQualityIssues = hasPermission(auth.user.roles, "data_quality.view")
+    ? db
+        .prepare("SELECT * FROM data_quality_issues ORDER BY CASE status WHEN 'open' THEN 1 ELSE 2 END, CASE severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 ELSE 3 END")
+        .all()
+    : [];
   const meetings = db.prepare("SELECT * FROM meetings ORDER BY meeting_date ASC").all();
-  const importJobs = db.prepare("SELECT * FROM import_jobs ORDER BY created_at DESC LIMIT 30").all();
+  const importJobs = hasPermission(auth.user.roles, "import.manage")
+    ? db.prepare("SELECT * FROM import_jobs ORDER BY created_at DESC LIMIT 30").all()
+    : [];
   const auditLogs = hasPermission(auth.user.roles, "audit.view")
     ? db.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100").all()
     : [];
@@ -68,6 +77,70 @@ export async function PATCH(req: Request) {
 
   const body = await req.json();
   const db = getDb();
+
+  // Override §12 & §14: Audit logs are strictly immutable
+  if (body.type === "audit_log") {
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "audit_logs",
+      entityId: body.id || null,
+      details: { reason: "immutable_audit_log" },
+    });
+    return NextResponse.json({ error: "Forbidden — audit logs are immutable" }, { status: 403 });
+  }
+
+  // Override §4 & §14: Role modification — strictly blocks self-privilege escalation!
+  if (body.type === "role_assignment") {
+    if (!canModifyUserRole(auth.user.id, String(body.target_employee_id), auth.user.roles)) {
+      logAudit({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        action: "AUTHZ_DENIED",
+        entityType: "role_assignment",
+        entityId: String(body.target_employee_id),
+        details: { reason: auth.user.id === body.target_employee_id ? "self_privilege_escalation_blocked" : "missing_admin_manage" },
+      });
+      return NextResponse.json(
+        { error: "Forbidden — self-privilege escalation or unauthorized role change denied" },
+        { status: 403 }
+      );
+    }
+
+    if (body.action === "grant") {
+      db.prepare("INSERT OR IGNORE INTO employee_roles (employee_id, role_id) VALUES (?, ?)").run(
+        body.target_employee_id,
+        body.role_id
+      );
+    } else if (body.action === "revoke") {
+      db.prepare("DELETE FROM employee_roles WHERE employee_id = ? AND role_id = ?").run(
+        body.target_employee_id,
+        body.role_id
+      );
+    }
+    db.prepare(
+      `INSERT INTO permission_change_history (id, organization_id, actor_id, target_employee_id, role_id, change_type, reason)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      newId("pch"),
+      auth.user.organizationId,
+      auth.user.id,
+      body.target_employee_id,
+      body.role_id,
+      body.action === "revoke" ? "revoked" : "granted",
+      body.reason || ""
+    );
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "ROLE_ASSIGNMENT_CHANGED",
+      entityType: "employee_roles",
+      entityId: String(body.target_employee_id),
+      details: { role_id: body.role_id, action: body.action },
+    });
+    return NextResponse.json({ ok: true });
+  }
 
   if (body.type === "data_quality") {
     if (!hasPermission(auth.user.roles, "data_quality.manage")) {
@@ -95,4 +168,17 @@ export async function PATCH(req: Request) {
   }
 
   return NextResponse.json({ error: "Unknown admin action" }, { status: 400 });
+}
+
+export async function DELETE() {
+  const auth = await requireAuth();
+  if ("error" in auth) return auth.error;
+  logAudit({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "AUTHZ_DENIED",
+    entityType: "audit_logs",
+    details: { reason: "delete_audit_logs_forbidden" },
+  });
+  return NextResponse.json({ error: "Forbidden — deleting audit logs is prohibited" }, { status: 403 });
 }

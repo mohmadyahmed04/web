@@ -656,4 +656,121 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details_json TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- OVERRIDE §1, §3, §6: Field-Level Security Separated Tables & Zero-Trust Governance
+CREATE TABLE IF NOT EXISTS organization_memberships (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','offboarded')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(organization_id, employee_id)
+);
+
+CREATE TABLE IF NOT EXISTS channel_members (
+  channel_id TEXT NOT NULL,
+  employee_id TEXT NOT NULL,
+  role_in_channel TEXT NOT NULL DEFAULT 'member',
+  joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (channel_id, employee_id)
+);
+
+CREATE TABLE IF NOT EXISTS debt_records (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  debtor_description TEXT,
+  amount_egp REAL NOT NULL,
+  settlement_status TEXT NOT NULL DEFAULT 'unsettled',
+  is_marketing_expense INTEGER NOT NULL DEFAULT 0 CHECK (is_marketing_expense = 0),
+  notes TEXT,
+  source_file TEXT,
+  source_sheet TEXT,
+  source_row INTEGER,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS product_cost_versions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  manufacturing_cost_egp REAL,
+  min_authorized_price_egp REAL,
+  effective_from TEXT NOT NULL DEFAULT (datetime('now')),
+  approved_by TEXT,
+  is_verified INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS product_price_versions (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  version INTEGER NOT NULL DEFAULT 1,
+  approved_selling_price_egp REAL,
+  effective_from TEXT NOT NULL DEFAULT (datetime('now')),
+  approved_by TEXT,
+  is_verified INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS employee_compensation (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  employee_id TEXT NOT NULL UNIQUE,
+  monthly_salary_egp REAL,
+  contract_type TEXT,
+  notes TEXT,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS permission_change_history (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  target_employee_id TEXT NOT NULL,
+  role_id TEXT NOT NULL,
+  change_type TEXT NOT NULL CHECK (change_type IN ('granted','revoked')),
+  reason TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  depends_on_task_id TEXT NOT NULL,
+  UNIQUE(task_id, depends_on_task_id)
+);
+
+CREATE TABLE IF NOT EXISTS opportunity_stage_history (
+  id TEXT PRIMARY KEY,
+  opportunity_id TEXT NOT NULL,
+  from_stage TEXT,
+  to_stage TEXT NOT NULL,
+  changed_by TEXT,
+  changed_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS invoices (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  opportunity_id TEXT,
+  invoice_number TEXT NOT NULL UNIQUE,
+  total_due_egp REAL NOT NULL,
+  issued_date TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'issued',
+  source_file TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS payment_allocations (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL,
+  invoice_id TEXT NOT NULL,
+  amount_egp REAL NOT NULL CHECK (amount_egp > 0),
+  allocated_date TEXT NOT NULL,
+  is_verified INTEGER NOT NULL DEFAULT 0,
+  notes TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `;

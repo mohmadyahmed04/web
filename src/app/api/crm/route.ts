@@ -1,33 +1,53 @@
 import { NextResponse } from "next/server";
 import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
+import { hasPermission } from "@/lib/auth/rbac";
 import {
   computeLeadScore,
   computeReceivableBalance,
   computeStageProbability,
   computeWeightedOpenValue,
 } from "@/lib/engines/crm-engine";
+import { validateLeadQualification } from "@/lib/engines/workflow-engine";
 
 export async function GET() {
   const auth = await requireAuth("crm.view");
   if ("error" in auth) return auth.error;
 
+  const canViewAll = hasPermission(auth.user.roles, "crm.view_all");
   const db = getDb();
-  const rows = db
-    .prepare(
-      `SELECT o.*, a.business_name, a.segment, a.city, a.phone, a.website, a.social_url, a.public_source_url, a.contact_consent
-       FROM opportunities o
-       JOIN accounts a ON a.id = o.account_id
-       ORDER BY o.created_at DESC`
-    )
-    .all() as Array<Record<string, unknown>>;
+
+  // Override §4 & §14: Sales Rep A can ONLY see their own assigned opportunities (record-level isolation)
+  const rows = (
+    canViewAll
+      ? db
+          .prepare(
+            `SELECT o.*, a.business_name, a.segment, a.city, a.phone, a.website, a.social_url, a.public_source_url, a.contact_consent
+             FROM opportunities o
+             JOIN accounts a ON a.id = o.account_id
+             ORDER BY o.created_at DESC`
+          )
+          .all()
+      : db
+          .prepare(
+            `SELECT o.*, a.business_name, a.segment, a.city, a.phone, a.website, a.social_url, a.public_source_url, a.contact_consent
+             FROM opportunities o
+             JOIN accounts a ON a.id = o.account_id
+             WHERE o.owner_id = ?
+             ORDER BY o.created_at DESC`
+          )
+          .all(auth.user.id)
+  ) as Array<Record<string, unknown>>;
 
   const activities = db
     .prepare("SELECT * FROM sales_activities ORDER BY activity_date DESC, created_at DESC LIMIT 100")
     .all();
-
-  const employees = db.prepare("SELECT id, full_name, full_name_ar FROM employees").all();
-  const products = db.prepare("SELECT id, sku, name, name_ar, approved_selling_price_egp FROM products").all();
+  const employees = db
+    .prepare("SELECT id, full_name, full_name_ar FROM employees WHERE organization_id = ?")
+    .all(auth.user.organizationId);
+  const products = db
+    .prepare("SELECT id, sku, name, name_ar, approved_selling_price_egp FROM products")
+    .all();
   const partners = db.prepare("SELECT id, code, business_name FROM partners").all();
 
   const enriched = rows.map((r) => {
@@ -123,9 +143,28 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: true, id }, { status: 201 });
   }
 
-  // Duplicate detection by business_name + phone
+  // Business Rule §12: Enforce strict lead qualification criteria if caller marks is_qualified=true
+  let isQualifiedFlag = 0;
+  if (body.is_qualified) {
+    const check = validateLeadQualification({
+      isVerified: Boolean(body.is_verified),
+      segment: body.segment,
+      needEvidence: body.source_evidence || body.need_evidence,
+      productInterest: body.product_interest,
+      phone: body.phone,
+      estimatedPurchaseDate: body.next_follow_up || body.estimated_purchase_date,
+    });
+    if (!check.qualified) {
+      return NextResponse.json(
+        { error: `Lead cannot be qualified — missing mandatory fields: ${check.missingFields.join(", ")}` },
+        { status: 400 }
+      );
+    }
+    isQualifiedFlag = 1;
+  }
+
   const dup = db
-    .prepare("SELECT id, business_name FROM accounts WHERE lower(business_name) = lower(?) AND (phone = ? OR ? IS NULL)")
+    .prepare("SELECT id FROM accounts WHERE lower(business_name) = lower(?) AND (phone = ? OR ? IS NULL)")
     .get(body.business_name, body.phone || null, body.phone || null) as { id: string } | undefined;
 
   const accountId = dup ? dup.id : newId("acc");
@@ -174,7 +213,7 @@ export async function POST(req: Request) {
     body.last_touch_source || null,
     body.campaign || null,
     body.is_verified ? 1 : 0,
-    body.is_qualified ? 1 : 0,
+    isQualifiedFlag,
     body.score_icp ?? null,
     body.score_need ?? null,
     body.score_timing ?? null,
@@ -186,7 +225,18 @@ export async function POST(req: Request) {
     body.notes || null
   );
 
-  logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "CRM_OPPORTUNITY_CREATED", entityType: "opportunity", entityId: oppId, details: { leadCode, business: body.business_name } });
+  db.prepare(
+    "INSERT INTO opportunity_stage_history (id, opportunity_id, from_stage, to_stage, changed_by) VALUES (?, ?, NULL, ?, ?)"
+  ).run(newId("osh"), oppId, body.sales_stage || "Identified", auth.user.id);
+
+  logAudit({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "CRM_OPPORTUNITY_CREATED",
+    entityType: "opportunity",
+    entityId: oppId,
+    details: { leadCode, business: body.business_name },
+  });
   return NextResponse.json({ ok: true, id: oppId, lead_code: leadCode }, { status: 201 });
 }
 
@@ -196,6 +246,29 @@ export async function PATCH(req: Request) {
 
   const body = await req.json();
   const db = getDb();
+
+  const existing = db.prepare("SELECT * FROM opportunities WHERE id = ?").get(body.id) as
+    | { id: string; owner_id: string | null; sales_stage: string }
+    | undefined;
+  if (!existing) return NextResponse.json({ error: "Opportunity not found" }, { status: 404 });
+
+  // Override §4 & §14: Prevent Sales A from modifying Sales B's unassigned opportunity (IDOR defense)
+  if (!hasPermission(auth.user.roles, "crm.view_all") && existing.owner_id !== auth.user.id) {
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "opportunity",
+      entityId: existing.id,
+      details: { reason: "idor_unassigned_opportunity" },
+    });
+    return NextResponse.json({ error: "Forbidden — you can only update your own assigned opportunities" }, { status: 403 });
+  }
+
+  // Business Rule §12: Lost opportunities require a lost_reason
+  if (body.commercial_status === "Lost" && (!body.lost_reason || String(body.lost_reason).trim().length < 2)) {
+    return NextResponse.json({ error: "A lost_reason is required when marking an opportunity Lost" }, { status: 400 });
+  }
 
   db.prepare(`
     UPDATE opportunities
@@ -246,6 +319,12 @@ export async function PATCH(req: Request) {
     body.notes ?? null,
     body.id
   );
+
+  if (body.sales_stage && body.sales_stage !== existing.sales_stage) {
+    db.prepare(
+      "INSERT INTO opportunity_stage_history (id, opportunity_id, from_stage, to_stage, changed_by) VALUES (?, ?, ?, ?, ?)"
+    ).run(newId("osh"), existing.id, existing.sales_stage, body.sales_stage, auth.user.id);
+  }
 
   logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "CRM_OPPORTUNITY_UPDATED", entityType: "opportunity", entityId: body.id, details: body });
   return NextResponse.json({ ok: true });

@@ -1,21 +1,35 @@
 import { NextResponse } from "next/server";
 import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
+import { hasPermission } from "@/lib/auth/rbac";
 import { computeFinancialSummary } from "@/lib/engines/kpi-engine";
 
 export async function GET() {
   const auth = await requireAuth("finance.view");
   if ("error" in auth) return auth.error;
 
+  const canViewDebt = hasPermission(auth.user.roles, "finance.view_debt");
   const db = getDb();
-  const org = db.prepare("SELECT confirmed_available_cash_egp FROM organizations LIMIT 1").get() as {
-    confirmed_available_cash_egp: number | null;
-  };
-  const expenses = db.prepare("SELECT * FROM expenses ORDER BY entry_date DESC, created_at DESC").all() as Array<{
-    id: string;
-    amount_egp: number;
-    classification: string;
-  }>;
+
+  const org = db
+    .prepare("SELECT confirmed_available_cash_egp FROM organizations WHERE id = ?")
+    .get(auth.user.organizationId) as { confirmed_available_cash_egp: number | null } | undefined;
+
+  // Never leak personal_debt rows to roles without finance.view_debt (e.g., CMO)
+  const rawExpenses = db
+    .prepare(
+      canViewDebt
+        ? "SELECT * FROM expenses ORDER BY entry_date DESC, created_at DESC"
+        : "SELECT * FROM expenses WHERE classification <> 'personal_debt' ORDER BY entry_date DESC, created_at DESC"
+    )
+    .all() as Array<{ id: string; amount_egp: number; classification: string }>;
+
+  const debtRecords = canViewDebt
+    ? db
+        .prepare("SELECT * FROM debt_records WHERE organization_id = ? ORDER BY created_at DESC")
+        .all(auth.user.organizationId)
+    : [];
+
   const receivables = db
     .prepare(
       `SELECT o.id, o.lead_code, a.business_name, o.invoice_id, o.due_egp, o.collected_egp, o.payment_status, o.won_date
@@ -26,11 +40,26 @@ export async function GET() {
 
   const summary = computeFinancialSummary({
     approvedHistoricalBudget: 16000,
-    expenses,
+    expenses: rawExpenses,
     confirmedCash: org?.confirmed_available_cash_egp ?? null,
   });
 
-  return NextResponse.json({ summary, expenses, receivables });
+  // Redact personal debt figures from summary if caller lacks finance.view_debt
+  const safeSummary = canViewDebt
+    ? summary
+    : {
+        ...summary,
+        personalDebtTotal: null,
+        remainingWithDebt: null,
+      };
+
+  return NextResponse.json({
+    summary: safeSummary,
+    expenses: rawExpenses,
+    debtRecords: canViewDebt ? debtRecords : undefined,
+    canViewDebt,
+    receivables,
+  });
 }
 
 export async function POST(req: Request) {
@@ -38,6 +67,22 @@ export async function POST(req: Request) {
   if ("error" in auth) return auth.error;
 
   const body = await req.json();
+  // Prevent mass-assignment / cross-org tampering
+  if (body.organization_id && body.organization_id !== auth.user.organizationId) {
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "AUTHZ_DENIED",
+      entityType: "organization_isolation",
+      entityId: String(body.organization_id),
+    });
+    return NextResponse.json({ error: "Forbidden — cross-organization write denied" }, { status: 403 });
+  }
+
+  if (body.classification === "personal_debt" && !hasPermission(auth.user.roles, "finance.view_debt")) {
+    return NextResponse.json({ error: "Forbidden — debt_records permission required" }, { status: 403 });
+  }
+
   const db = getDb();
   const id = newId("exp");
   const amt = Number(body.amount_egp);
@@ -63,7 +108,14 @@ export async function POST(req: Request) {
     body.notes || ""
   );
 
-  logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "EXPENSE_CREATED", entityType: "expense", entityId: id, details: { title: body.title, amount_egp: amt, classification: body.classification } });
+  logAudit({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "EXPENSE_CREATED",
+    entityType: "expense",
+    entityId: id,
+    details: { title: body.title, amount_egp: amt, classification: body.classification },
+  });
   return NextResponse.json({ ok: true, id }, { status: 201 });
 }
 
@@ -75,11 +127,21 @@ export async function PATCH(req: Request) {
   const db = getDb();
 
   if (body.type === "confirmed_cash") {
-    const val = body.confirmed_available_cash_egp === null || body.confirmed_available_cash_egp === ""
-      ? null
-      : Number(body.confirmed_available_cash_egp);
-    db.prepare("UPDATE organizations SET confirmed_available_cash_egp = ?, updated_at = datetime('now') WHERE id = 'org-subzerox'").run(val);
-    logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "CONFIRMED_CASH_UPDATED", entityType: "organization", entityId: "org-subzerox", details: { confirmed_available_cash_egp: val } });
+    const val =
+      body.confirmed_available_cash_egp === null || body.confirmed_available_cash_egp === ""
+        ? null
+        : Number(body.confirmed_available_cash_egp);
+    db.prepare(
+      "UPDATE organizations SET confirmed_available_cash_egp = ?, updated_at = datetime('now') WHERE id = ?"
+    ).run(val, auth.user.organizationId);
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "CONFIRMED_CASH_UPDATED",
+      entityType: "organization",
+      entityId: auth.user.organizationId,
+      details: { confirmed_available_cash_egp: val },
+    });
     return NextResponse.json({ ok: true });
   }
 
@@ -90,6 +152,13 @@ export async function PATCH(req: Request) {
     WHERE id = ?
   `).run(body.approval_status ?? null, body.payment_status ?? null, body.id);
 
-  logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "EXPENSE_UPDATED", entityType: "expense", entityId: body.id, details: body });
+  logAudit({
+    actorId: auth.user.id,
+    actorEmail: auth.user.email,
+    action: "EXPENSE_UPDATED",
+    entityType: "expense",
+    entityId: body.id,
+    details: body,
+  });
   return NextResponse.json({ ok: true });
 }

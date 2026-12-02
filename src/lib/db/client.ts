@@ -6,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { SQLITE_SCHEMA } from "./schema";
 import { seedIfNeeded } from "./seed";
+import { ensureSecuritySeed } from "./ensure-security-tables";
 
 const globalForDb = globalThis as unknown as {
   __subzeroxDb?: DatabaseSync;
@@ -35,6 +36,7 @@ export function getDb(): DatabaseSync {
   const db = new DatabaseSync(dbPath);
   db.exec(SQLITE_SCHEMA);
   seedIfNeeded(db);
+  ensureSecuritySeed(db);
 
   globalForDb.__subzeroxDb = db;
   return db;

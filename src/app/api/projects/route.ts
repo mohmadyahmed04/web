@@ -1,17 +1,39 @@
 import { NextResponse } from "next/server";
 import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
+import { hasPermission } from "@/lib/auth/rbac";
+import { isValidTransition, VALID_TASK_TRANSITIONS } from "@/lib/engines/workflow-engine";
 
 export async function GET() {
   const auth = await requireAuth("tasks.view");
   if ("error" in auth) return auth.error;
 
+  const canViewAll = hasPermission(auth.user.roles, "tasks.view_all");
   const db = getDb();
-  const projects = db.prepare("SELECT * FROM projects ORDER BY week_number ASC, created_at ASC").all();
-  const tasks = db.prepare("SELECT * FROM tasks ORDER BY CASE priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, due_date ASC").all();
+  const projects = db
+    .prepare("SELECT * FROM projects WHERE organization_id = ? ORDER BY week_number ASC, created_at ASC")
+    .all(auth.user.organizationId);
+
+  // Override §14: General employees only see tasks assigned to them or reviewed by them
+  const tasks = canViewAll
+    ? db
+        .prepare(
+          "SELECT * FROM tasks WHERE organization_id = ? ORDER BY CASE priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, due_date ASC"
+        )
+        .all(auth.user.organizationId)
+    : db
+        .prepare(
+          "SELECT * FROM tasks WHERE organization_id = ? AND (assignee_id = ? OR reviewer_id = ?) ORDER BY CASE priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, due_date ASC"
+        )
+        .all(auth.user.organizationId, auth.user.id, auth.user.id);
+
   const timeEntries = db.prepare("SELECT * FROM time_entries ORDER BY work_date DESC LIMIT 100").all();
-  const employees = db.prepare("SELECT id, full_name, full_name_ar, job_title_ar, weekly_capacity_hours FROM employees").all();
-  const objectives = db.prepare("SELECT id, title FROM objectives").all();
+  const employees = db
+    .prepare("SELECT id, full_name, full_name_ar, job_title_ar, weekly_capacity_hours FROM employees WHERE organization_id = ?")
+    .all(auth.user.organizationId);
+  const objectives = db
+    .prepare("SELECT id, title FROM objectives WHERE organization_id = ?")
+    .all(auth.user.organizationId);
 
   return NextResponse.json({ projects, tasks, timeEntries, employees, objectives });
 }
@@ -21,6 +43,10 @@ export async function POST(req: Request) {
   if ("error" in auth) return auth.error;
 
   const body = await req.json();
+  if (body.organization_id && body.organization_id !== auth.user.organizationId) {
+    return NextResponse.json({ error: "Forbidden — cross-organization write denied" }, { status: 403 });
+  }
+
   const db = getDb();
 
   if (body.type === "time_entry") {
@@ -61,10 +87,11 @@ export async function POST(req: Request) {
       status, priority, assignee_id, reviewer_id, start_date, due_date,
       estimated_hours, expected_deliverable, acceptance_criteria,
       raci_r, raci_a, raci_c, raci_i
-    ) VALUES (?, ?, 'org-subzerox', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     code,
+    auth.user.organizationId,
     body.project_id || "proj-w1",
     body.objective_id || "obj-1",
     body.title,
@@ -95,10 +122,41 @@ export async function PATCH(req: Request) {
   const body = await req.json();
   const db = getDb();
 
+  const existing = db
+    .prepare("SELECT id, organization_id, assignee_id, reviewer_id, status, completion_evidence FROM tasks WHERE id = ?")
+    .get(body.id) as
+    | { id: string; organization_id: string; assignee_id: string | null; reviewer_id: string | null; status: string; completion_evidence: string | null }
+    | undefined;
+
+  if (!existing) return NextResponse.json({ error: "Task not found" }, { status: 404 });
+
+  // Organization boundary check
+  if (existing.organization_id !== auth.user.organizationId) {
+    logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "AUTHZ_DENIED", entityType: "task", entityId: existing.id, details: { reason: "cross_org" } });
+    return NextResponse.json({ error: "Forbidden — cross-organization access denied" }, { status: 403 });
+  }
+
+  // Record-level ownership check for non-managers
+  if (
+    !hasPermission(auth.user.roles, "tasks.view_all") &&
+    existing.assignee_id !== auth.user.id &&
+    existing.reviewer_id !== auth.user.id
+  ) {
+    logAudit({ actorId: auth.user.id, actorEmail: auth.user.email, action: "AUTHZ_DENIED", entityType: "task", entityId: existing.id, details: { reason: "unassigned_task" } });
+    return NextResponse.json({ error: "Forbidden — you cannot modify another employee's restricted task" }, { status: 403 });
+  }
+
+  // Explicit state machine check
+  if (body.status && !isValidTransition(VALID_TASK_TRANSITIONS, existing.status, body.status)) {
+    return NextResponse.json(
+      { error: `Invalid task transition: ${existing.status} -> ${body.status}` },
+      { status: 400 }
+    );
+  }
+
   // Enforce completion evidence when marking Done
   if (body.status === "done") {
-    const existing = db.prepare("SELECT completion_evidence FROM tasks WHERE id = ?").get(body.id) as { completion_evidence: string | null } | undefined;
-    const ev = body.completion_evidence || existing?.completion_evidence;
+    const ev = body.completion_evidence || existing.completion_evidence;
     if (!ev || String(ev).trim().length < 3) {
       return NextResponse.json(
         { error: "Completion evidence is required before marking a task Done (يرجى إرفاق دليل الإنجاز قبل إغلاق المهمة)" },
