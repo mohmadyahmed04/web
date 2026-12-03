@@ -38,12 +38,15 @@ export function GovernanceModule({
   const [adminData, setAdminData] = useState<{
     departments: Array<Record<string, unknown>>;
     employees: Array<Record<string, unknown>>;
+    pendingRegistrations?: Array<Record<string, unknown>>;
     roles: Array<Record<string, unknown>>;
     dataQualityIssues: Array<Record<string, unknown>>;
     importJobs: Array<Record<string, unknown>>;
     integrations: Array<Record<string, unknown>>;
     auditLogs: Array<Record<string, unknown>>;
   } | null>(null);
+  const [supabaseHealth, setSupabaseHealth] = useState<Record<string, unknown> | null>(null);
+  const [approvalRole, setApprovalRole] = useState<Record<string, string>>({});
 
   const [msgText, setMsgText] = useState("");
   const [decFilter, setDecFilter] = useState("all");
@@ -78,9 +81,23 @@ export function GovernanceModule({
   };
 
   const loadAdmin = async () => {
-    const r = await fetch("/api/admin");
+    const [r, h] = await Promise.all([fetch("/api/admin"), fetch("/api/health/supabase")]);
     if (r.ok) setAdminData(await r.json());
+    if (h.ok) setSupabaseHealth(await h.json());
   };
+
+  async function handleUserApproval(targetEmployeeId: string, approve: boolean) {
+    await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: approve ? "approve_user" : "reject_user",
+        target_employee_id: targetEmployeeId,
+        role_id: approvalRole[targetEmployeeId] || "role-emp",
+      }),
+    });
+    loadAdmin();
+  }
 
   useEffect(() => {
     if (activeSection === "decisions") loadDecisions();
@@ -542,6 +559,69 @@ export function GovernanceModule({
         </span>
       </h1>
 
+      {/* Live Supabase <-> Vercel Connection Diagnostics */}
+      {supabaseHealth && (
+        <div className="szx-card p-4 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold text-sm text-[#38BDF8]">
+              {isAr ? "فحص ربط Supabase مع Vercel" : "Supabase ↔ Vercel Live Connection Check"}
+            </span>
+            <span
+              className={`px-2 py-0.5 rounded font-semibold text-[10px] ${
+                supabaseHealth.connected ? "bg-[#22C55E]/15 text-[#22C55E]" : "bg-[#F59E0B]/15 text-[#F59E0B]"
+              }`}
+            >
+              {supabaseHealth.connected ? "CONNECTED" : "SQLITE FALLBACK (ENV MISSING)"}
+            </span>
+          </div>
+          <p className="text-[#CBD5E1]">{String(supabaseHealth.migrationHint || supabaseHealth.message || "")}</p>
+        </div>
+      )}
+
+      {/* Pending Gmail Registration Approvals (CEO Mostafa Halel & CMO/CTO Ahmed Mohamady) */}
+      {hasPerm(user, "admin.manage") && adminData.pendingRegistrations && adminData.pendingRegistrations.length > 0 && (
+        <div className="szx-card p-4 space-y-3 border-[#38BDF8]/50">
+          <h2 className="text-sm font-bold text-[#38BDF8]">
+            {isAr
+              ? `طلبات تسجيل بالـ Gmail بانتظار موافقتك (${adminData.pendingRegistrations.length})`
+              : `Pending Gmail Registrations Awaiting Approval (${adminData.pendingRegistrations.length})`}
+          </h2>
+          <div className="space-y-2">
+            {adminData.pendingRegistrations.map((req) => {
+              const rid = String(req.id);
+              return (
+                <div key={rid} className="szx-elevated p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold">{String(req.full_name)}</div>
+                    <div className="text-[#38BDF8]" dir="ltr">{String(req.email)}</div>
+                    <div className="text-[10px] text-[#64748B]">{String(req.job_title)} • {String(req.created_at)}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={approvalRole[rid] || "role-emp"}
+                      onChange={(e) => setApprovalRole({ ...approvalRole, [rid]: e.target.value })}
+                      className="szx-input py-1 text-xs"
+                    >
+                      {adminData.roles.map((r) => (
+                        <option key={String(r.id)} value={String(r.id)}>
+                          {isAr ? String(r.name_ar) : String(r.name)}
+                        </option>
+                      ))}
+                    </select>
+                    <button onClick={() => handleUserApproval(rid, true)} className="szx-btn-primary py-1 text-xs">
+                      {isAr ? "موافقة وتفعيل" : "Approve"}
+                    </button>
+                    <button onClick={() => handleUserApproval(rid, false)} className="szx-btn-ghost py-1 text-xs text-[#EF4444]">
+                      {isAr ? "رفض" : "Reject"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
         {adminData.employees.map((e) => {
           const roles = (e.roles as Array<{ name: string; name_ar: string }>) || [];
@@ -552,6 +632,7 @@ export function GovernanceModule({
                 <div>
                   <h2 className="font-bold text-sm">{isAr ? String(e.full_name_ar) : String(e.full_name)}</h2>
                   <div className="text-[#94A3B8]">{isAr ? String(e.job_title_ar) : String(e.job_title)}</div>
+                  <div className="text-[10px] text-[#64748B]" dir="ltr">{String(e.email)}</div>
                 </div>
                 {overloaded && (
                   <span className="px-2 py-0.5 rounded bg-[#EF4444]/15 text-[#EF4444] text-[10px] flex items-center gap-1">

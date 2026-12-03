@@ -18,17 +18,16 @@ Open [http://localhost:3000](http://localhost:3000). On first run, the local rel
 - `SUB_ZERO_X_CRM.xlsx` (13-stage CRM, 6-factor lead scoring, historical `HIST-001` أثماري transaction)
 - `SUB_ZERO_X_90_Day_Execution.xlsx` (13-week 3-phase roadmap, 30-day content plan, 15 ICE-ranked experiments, 18 channels, 15 root causes, 8 competitors)
 
-### Demo Accounts (Seeded with Real Bcrypt Password Hashes)
+### Leadership Accounts & Gmail Approval Workflow (Initial Password: `SubZeroX@2026`)
 
-| Role | Email | Password |
-|------|-------|----------|
-| **CEO** (Full Executive & Approval Access) | `ceo@subzerox.eg` | `SubZeroX@2026` |
-| **CMO** (Marketing, Growth, CRM, Content) | `cmo@subzerox.eg` | `SubZeroX@2026` |
-| **Sales Manager** (CRM, Leads, Partners) | `sales@subzerox.eg` | `SubZeroX@2026` |
-| **Finance Employee** (Budgets, Expenses, Costs) | `finance@subzerox.eg` | `SubZeroX@2026` |
-| **Marketing Employee** (Content, Experiments, Tasks) | `marketing@subzerox.eg` | `SubZeroX@2026` |
-| **General Employee** (My Workspace, Tasks, Channels) | `employee@subzerox.eg` | `SubZeroX@2026` |
-| **System Admin** (Users, Roles, Imports, Audit) | `admin@subzerox.eg` | `SubZeroX@2026` |
+| Role | Name | Email |
+|------|------|-------|
+| **CEO** (Full Permissions) | Mostafa Halel (`مصطفى هليل`) | `mostafa.halel@subzerox.eg` |
+| **CMO & CTO** (Marketing, Growth, Tech & Approvals) | Ahmed Mohamady (`أحمد محمدي`) | `ahmed.mohamady@subzerox.eg` |
+
+- Any new team member can register with their **`@gmail.com`** address from the Login screen (`تسجيل جديد بالـ Gmail`).
+- Pending accounts remain **blocked (`403`)** until **Mostafa Halel (CEO)** or **Ahmed Mohamady (CMO & CTO)** approves them and assigns a role under **Employees & Departments**.
+- Verify your live Vercel ↔ Supabase connection anytime at `/api/health/supabase` (or under **Settings**).
 
 ---
 

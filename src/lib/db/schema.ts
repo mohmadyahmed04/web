@@ -662,7 +662,7 @@ CREATE TABLE IF NOT EXISTS organization_memberships (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL,
   employee_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended','offboarded')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('pending','active','suspended','rejected','offboarded')),
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(organization_id, employee_id)

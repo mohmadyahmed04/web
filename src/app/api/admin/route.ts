@@ -59,9 +59,22 @@ export async function GET() {
     ? db.prepare("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100").all()
     : [];
 
+  const pendingRegistrations = hasPermission(auth.user.roles, "admin.manage")
+    ? db
+        .prepare(
+          `SELECT e.id, e.email, e.full_name, e.full_name_ar, e.job_title, e.created_at, om.status as membership_status
+           FROM employees e
+           JOIN organization_memberships om ON om.employee_id = e.id AND om.organization_id = e.organization_id
+           WHERE e.organization_id = ? AND om.status = 'pending'
+           ORDER BY e.created_at DESC`
+        )
+        .all(orgId)
+    : [];
+
   return NextResponse.json({
     departments,
     employees: enrichedEmployees,
+    pendingRegistrations,
     roles,
     dataQualityIssues,
     meetings,
@@ -89,6 +102,64 @@ export async function PATCH(req: Request) {
       details: { reason: "immutable_audit_log" },
     });
     return NextResponse.json({ error: "Forbidden — audit logs are immutable" }, { status: 403 });
+  }
+
+  // Gmail Registration Approval / Rejection (CEO Mostafa Halel & CMO/CTO Ahmed Mohamady)
+  if (body.type === "approve_user" || body.type === "reject_user") {
+    if (!hasPermission(auth.user.roles, "admin.manage")) {
+      logAudit({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        action: "AUTHZ_DENIED",
+        entityType: "user_approval",
+        entityId: String(body.target_employee_id),
+      });
+      return NextResponse.json({ error: "Forbidden — CEO or CTO/Admin approval required" }, { status: 403 });
+    }
+    const targetId = String(body.target_employee_id);
+    if (body.type === "approve_user") {
+      const roleId = String(body.role_id || "role-emp");
+      db.exec("BEGIN TRANSACTION");
+      try {
+        db.prepare(
+          "UPDATE employees SET is_active = 1, availability_status = 'available', updated_at = datetime('now') WHERE id = ? AND organization_id = ?"
+        ).run(targetId, auth.user.organizationId);
+        db.prepare(
+          "UPDATE organization_memberships SET status = 'active', updated_at = datetime('now') WHERE employee_id = ? AND organization_id = ?"
+        ).run(targetId, auth.user.organizationId);
+        db.prepare("INSERT OR IGNORE INTO employee_roles (employee_id, role_id) VALUES (?, ?)").run(targetId, roleId);
+        db.prepare(
+          `INSERT INTO permission_change_history (id, organization_id, actor_id, target_employee_id, role_id, change_type, reason)
+           VALUES (?, ?, ?, ?, ?, 'granted', 'Approved Gmail registration')`
+        ).run(newId("pch"), auth.user.organizationId, auth.user.id, targetId, roleId);
+        db.exec("COMMIT");
+      } catch (err) {
+        db.exec("ROLLBACK");
+        throw err;
+      }
+      logAudit({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        action: "USER_REGISTRATION_APPROVED",
+        entityType: "employee",
+        entityId: targetId,
+        details: { assignedRoleId: roleId },
+      });
+      return NextResponse.json({ ok: true, status: "approved" });
+    } else {
+      db.prepare(
+        "UPDATE organization_memberships SET status = 'rejected', updated_at = datetime('now') WHERE employee_id = ? AND organization_id = ?"
+      ).run(targetId, auth.user.organizationId);
+      db.prepare("UPDATE employees SET is_active = 0 WHERE id = ? AND organization_id = ?").run(targetId, auth.user.organizationId);
+      logAudit({
+        actorId: auth.user.id,
+        actorEmail: auth.user.email,
+        action: "USER_REGISTRATION_REJECTED",
+        entityType: "employee",
+        entityId: targetId,
+      });
+      return NextResponse.json({ ok: true, status: "rejected" });
+    }
   }
 
   // Override §4 & §14: Role modification — strictly blocks self-privilege escalation!

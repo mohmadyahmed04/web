@@ -7,11 +7,39 @@ import type { DatabaseSync } from "node:sqlite";
 export function ensureSecuritySeed(db: DatabaseSync): void {
   const orgId = "org-subzerox";
 
-  // 1. Ensure production_manager role exists
+  // 1. Ensure production_manager and cto roles exist
   db.prepare(
     `INSERT OR IGNORE INTO roles (id, name, name_ar, description)
      VALUES ('role-prod', 'production_manager', 'مدير الإنتاج', 'Authorized product specifications, production orders, capacity')`
   ).run();
+  db.prepare(
+    `INSERT OR IGNORE INTO roles (id, name, name_ar, description)
+     VALUES ('role-cto', 'cto', 'المدير التقني (CTO)', 'Chief Technology Officer — system architecture, security, user approvals')`
+  ).run();
+
+  // 1b. Configure requested primary executive accounts:
+  // Account 1: CEO — Mostafa Halel (full permissions)
+  db.prepare(`
+    UPDATE employees
+    SET email = 'mostafa.halel@subzerox.eg',
+        full_name = 'Mostafa Halel',
+        full_name_ar = 'مصطفى هليل',
+        job_title = 'Chief Executive Officer (CEO)',
+        job_title_ar = 'المدير التنفيذي (CEO)'
+    WHERE id = 'emp-ceo'
+  `).run();
+
+  // Account 2: CMO & CTO — Ahmed Mohamady
+  db.prepare(`
+    UPDATE employees
+    SET email = 'ahmed.mohamady@subzerox.eg',
+        full_name = 'Ahmed Mohamady',
+        full_name_ar = 'أحمد محمدي',
+        job_title = 'CMO & CTO',
+        job_title_ar = 'مدير التسويق والمدير التقني (CMO & CTO)'
+    WHERE id = 'emp-cmo'
+  `).run();
+  db.prepare("INSERT OR IGNORE INTO employee_roles (employee_id, role_id) VALUES ('emp-cmo', 'role-cto')").run();
 
   // 2. Ensure organization_memberships exist for all seeded employees
   const emps = db.prepare("SELECT id, organization_id, is_active FROM employees").all() as Array<{

@@ -9,6 +9,7 @@
 export type RoleName =
   | "ceo"
   | "cmo"
+  | "cto"
   | "department_manager"
   | "sales_manager"
   | "sales_rep"
@@ -104,6 +105,24 @@ export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
     "communication.use",
     "data_quality.view", "data_quality.manage",
     "import.manage",
+  ],
+  cto: [
+    // CTO: technical architecture, security, RBAC & user registration approvals, audit logs, imports.
+    // Still does NOT automatically grant personal debt_records or employee_compensation.
+    "executive.view",
+    "strategy.view",
+    "okr.view",
+    "kpi.view",
+    "tasks.view", "tasks.view_all", "tasks.manage",
+    "products.view",
+    "reports.view", "reports.submit",
+    "decisions.view", "decisions.create",
+    "knowledge.view", "knowledge.edit",
+    "communication.use",
+    "data_quality.view", "data_quality.manage",
+    "import.manage",
+    "admin.manage",
+    "audit.view",
   ],
   department_manager: [
     "strategy.view",

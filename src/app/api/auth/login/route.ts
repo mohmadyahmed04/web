@@ -20,8 +20,11 @@ export async function POST(req: Request) {
     const db = getDb();
     const emp = db
       .prepare(
-        `SELECT id, email, password_hash, full_name, full_name_ar, is_active
-         FROM employees WHERE lower(email) = lower(?)`
+        `SELECT e.id, e.email, e.password_hash, e.full_name, e.full_name_ar, e.is_active,
+                om.status as membership_status
+         FROM employees e
+         LEFT JOIN organization_memberships om ON om.employee_id = e.id AND om.organization_id = e.organization_id
+         WHERE lower(e.email) = lower(?)`
       )
       .get(parsed.data.email) as
       | {
@@ -31,16 +34,28 @@ export async function POST(req: Request) {
           full_name: string;
           full_name_ar: string;
           is_active: number;
+          membership_status: string | null;
         }
       | undefined;
 
-    if (!emp || !emp.is_active) {
-      return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+    if (!emp) {
+      return NextResponse.json({ error: "Invalid credentials / بيانات الدخول غير صحيحة" }, { status: 401 });
     }
 
     const ok = bcrypt.compareSync(parsed.data.password, emp.password_hash);
     if (!ok) {
-      return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+      return NextResponse.json({ error: "Invalid credentials / بيانات الدخول غير صحيحة" }, { status: 401 });
+    }
+
+    if (emp.membership_status === "pending" || (!emp.is_active && emp.membership_status !== "suspended")) {
+      return NextResponse.json(
+        { error: "حسابك بانتظار موافقة الإدارة التنفيذية (Mostafa Halel أو Ahmed Mohamady) قبل الدخول." },
+        { status: 403 }
+      );
+    }
+
+    if (!emp.is_active || emp.membership_status === "suspended" || emp.membership_status === "rejected") {
+      return NextResponse.json({ error: "الحساب موقوف أو مرفوض — تواصل مع الإدارة." }, { status: 403 });
     }
 
     const res = NextResponse.json({
