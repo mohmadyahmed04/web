@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
+import bcrypt from "bcryptjs";
 import { getDb, newId } from "@/lib/db/client";
 import { requireAuth, logAudit } from "@/lib/auth/session";
-import { canModifyUserRole, hasPermission } from "@/lib/auth/rbac";
+import { canModifyUserRole, hasPermission, ROLE_PERMISSIONS } from "@/lib/auth/rbac";
 import { PHASE2_INTEGRATIONS } from "@/lib/integrations/adapter";
 
 export async function GET() {
@@ -15,12 +16,12 @@ export async function GET() {
     .prepare("SELECT * FROM departments WHERE organization_id = ? ORDER BY id ASC")
     .all(orgId);
 
-  // Never include password_hash or employee_compensation in general employee directory!
+  // Active employees only (never returns password_hash or employee_compensation)
   const employees = db
     .prepare(
       `SELECT e.id, e.email, e.full_name, e.full_name_ar, e.job_title, e.job_title_ar,
               e.department_id, e.weekly_capacity_hours, e.availability_status, e.responsibilities, e.is_active
-       FROM employees e WHERE e.organization_id = ? ORDER BY e.id ASC`
+       FROM employees e WHERE e.organization_id = ? AND e.is_active = 1 ORDER BY e.id ASC`
     )
     .all(orgId) as Array<Record<string, unknown>>;
 
@@ -76,6 +77,7 @@ export async function GET() {
     employees: enrichedEmployees,
     pendingRegistrations,
     roles,
+    rolePermissions: ROLE_PERMISSIONS,
     dataQualityIssues,
     meetings,
     importJobs,
@@ -160,6 +162,86 @@ export async function PATCH(req: Request) {
       });
       return NextResponse.json({ ok: true, status: "rejected" });
     }
+  }
+
+  // Remove / Offboard Employee (preserves historical business records, blocks removing self)
+  if (body.type === "remove_employee") {
+    if (!hasPermission(auth.user.roles, "admin.manage")) {
+      return NextResponse.json({ error: "Forbidden — CEO or CTO/Admin permission required" }, { status: 403 });
+    }
+    const targetId = String(body.target_employee_id);
+    if (targetId === auth.user.id) {
+      return NextResponse.json({ error: "لا يمكنك حذف حسابك الشخصي" }, { status: 400 });
+    }
+    db.exec("BEGIN TRANSACTION");
+    try {
+      db.prepare("UPDATE tasks SET assignee_id = ? WHERE assignee_id = ?").run(auth.user.id, targetId);
+      db.prepare("UPDATE employees SET is_active = 0, availability_status = 'offboarded', updated_at = datetime('now') WHERE id = ? AND organization_id = ?").run(targetId, auth.user.organizationId);
+      db.prepare("UPDATE organization_memberships SET status = 'offboarded', updated_at = datetime('now') WHERE employee_id = ? AND organization_id = ?").run(targetId, auth.user.organizationId);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "EMPLOYEE_REMOVED",
+      entityType: "employee",
+      entityId: targetId,
+    });
+    return NextResponse.json({ ok: true });
+  }
+
+  // Direct Employee Creation by CEO / CMO-CTO
+  if (body.type === "create_employee") {
+    if (!hasPermission(auth.user.roles, "admin.manage")) {
+      return NextResponse.json({ error: "Forbidden — CEO or CTO/Admin permission required" }, { status: 403 });
+    }
+    const email = String(body.email || "").trim().toLowerCase();
+    const fullName = String(body.full_name || "").trim();
+    const password = String(body.password || "SubZeroX@2026");
+    const roleId = String(body.role_id || "role-emp");
+    if (!email || !fullName) {
+      return NextResponse.json({ error: "الاسم والبريد الإلكتروني مطلوبان" }, { status: 400 });
+    }
+    const exists = db.prepare("SELECT id FROM employees WHERE lower(email) = lower(?)").get(email) as { id: string } | undefined;
+    if (exists) {
+      return NextResponse.json({ error: "هذا البريد الإلكتروني مسجل بالفعل" }, { status: 409 });
+    }
+    const newEmpId = newId("emp");
+    const hash = bcrypt.hashSync(password, 10);
+    db.exec("BEGIN TRANSACTION");
+    try {
+      db.prepare(`
+        INSERT INTO employees (
+          id, organization_id, email, password_hash, full_name, full_name_ar,
+          job_title, job_title_ar, department_id, weekly_capacity_hours,
+          availability_status, responsibilities, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 40, 'available', ?, 1)
+      `).run(
+        newEmpId, auth.user.organizationId, email, hash, fullName, fullName,
+        body.job_title || "Team Member", body.job_title || "عضو فريق",
+        body.department_id || "dept-ops", body.responsibilities || ""
+      );
+      db.prepare("INSERT INTO organization_memberships (id, organization_id, employee_id, status) VALUES (?, ?, ?, 'active')").run(
+        `om-${newEmpId}`, auth.user.organizationId, newEmpId
+      );
+      db.prepare("INSERT INTO employee_roles (employee_id, role_id) VALUES (?, ?)").run(newEmpId, roleId);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
+    }
+    logAudit({
+      actorId: auth.user.id,
+      actorEmail: auth.user.email,
+      action: "EMPLOYEE_CREATED",
+      entityType: "employee",
+      entityId: newEmpId,
+      details: { email, roleId },
+    });
+    return NextResponse.json({ ok: true, id: newEmpId }, { status: 201 });
   }
 
   // Override §4 & §14: Role modification — strictly blocks self-privilege escalation!

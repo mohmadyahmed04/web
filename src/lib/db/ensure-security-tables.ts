@@ -41,6 +41,18 @@ export function ensureSecuritySeed(db: DatabaseSync): void {
   `).run();
   db.prepare("INSERT OR IGNORE INTO employee_roles (employee_id, role_id) VALUES ('emp-cmo', 'role-cto')").run();
 
+  // 1c. Remove/offboard the 5 non-real seeded placeholder accounts so only real leadership starts active
+  const placeholderIds = ["emp-sales", "emp-fin", "emp-mkt", "emp-emp", "emp-admin"];
+  for (const pid of placeholderIds) {
+    db.prepare("UPDATE tasks SET assignee_id = 'emp-cmo' WHERE assignee_id = ?").run(pid);
+    db.prepare("UPDATE objectives SET owner_id = 'emp-ceo' WHERE owner_id = ?").run(pid);
+    db.prepare("UPDATE opportunities SET owner_id = 'emp-cmo' WHERE owner_id = ?").run(pid);
+    db.prepare("UPDATE employees SET is_active = 0, availability_status = 'offboarded' WHERE id = ?").run(pid);
+    db.prepare(
+      "INSERT OR REPLACE INTO organization_memberships (id, organization_id, employee_id, status) VALUES (?, ?, ?, 'offboarded')"
+    ).run(`om-${pid}`, orgId, pid);
+  }
+
   // 2. Ensure organization_memberships exist for all seeded employees
   const emps = db.prepare("SELECT id, organization_id, is_active FROM employees").all() as Array<{
     id: string;

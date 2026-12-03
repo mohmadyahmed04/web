@@ -40,6 +40,7 @@ export function GovernanceModule({
     employees: Array<Record<string, unknown>>;
     pendingRegistrations?: Array<Record<string, unknown>>;
     roles: Array<Record<string, unknown>>;
+    rolePermissions?: Record<string, string[]>;
     dataQualityIssues: Array<Record<string, unknown>>;
     importJobs: Array<Record<string, unknown>>;
     integrations: Array<Record<string, unknown>>;
@@ -47,6 +48,9 @@ export function GovernanceModule({
   } | null>(null);
   const [supabaseHealth, setSupabaseHealth] = useState<Record<string, unknown> | null>(null);
   const [approvalRole, setApprovalRole] = useState<Record<string, string>>({});
+  const [showAddEmp, setShowAddEmp] = useState(false);
+  const [newEmp, setNewEmp] = useState({ full_name: "", email: "", job_title: "", password: "SubZeroX@2026", role_id: "role-emp" });
+  const [adminFeedback, setAdminFeedback] = useState<string | null>(null);
 
   const [msgText, setMsgText] = useState("");
   const [decFilter, setDecFilter] = useState("all");
@@ -87,7 +91,8 @@ export function GovernanceModule({
   };
 
   async function handleUserApproval(targetEmployeeId: string, approve: boolean) {
-    await fetch("/api/admin", {
+    setAdminFeedback(null);
+    const res = await fetch("/api/admin", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -96,6 +101,57 @@ export function GovernanceModule({
         role_id: approvalRole[targetEmployeeId] || "role-emp",
       }),
     });
+    if (res.ok) setAdminFeedback(approve ? (isAr ? "تمت الموافقة وتفعيل الحساب بنجاح" : "Account approved & activated") : (isAr ? "تم رفض الطلب" : "Request rejected"));
+    loadAdmin();
+  }
+
+  async function handleRemoveEmployee(targetEmployeeId: string) {
+    setAdminFeedback(null);
+    const res = await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "remove_employee", target_employee_id: targetEmployeeId }),
+    });
+    const j = await res.json();
+    if (!res.ok) setAdminFeedback(j.error || "Failed");
+    else setAdminFeedback(isAr ? "تم حذف/تعطيل الموظف بنجاح مع الحفاظ على السجلات التاريخية" : "Employee removed cleanly");
+    loadAdmin();
+  }
+
+  async function handleToggleRole(targetEmployeeId: string, roleId: string, currentlyHas: boolean) {
+    setAdminFeedback(null);
+    const res = await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "role_assignment",
+        target_employee_id: targetEmployeeId,
+        role_id: roleId,
+        action: currentlyHas ? "revoke" : "grant",
+      }),
+    });
+    const j = await res.json();
+    if (!res.ok) setAdminFeedback(j.error || "Forbidden");
+    else setAdminFeedback(isAr ? "تم تحديث صلاحيات الموظف وتسجيل التغيير في سجل التدقيق" : "Employee role updated & logged");
+    loadAdmin();
+  }
+
+  async function handleCreateEmployee(e: React.FormEvent) {
+    e.preventDefault();
+    setAdminFeedback(null);
+    const res = await fetch("/api/admin", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "create_employee", ...newEmp }),
+    });
+    const j = await res.json();
+    if (!res.ok) {
+      setAdminFeedback(j.error || "Failed");
+      return;
+    }
+    setNewEmp({ full_name: "", email: "", job_title: "", password: "SubZeroX@2026", role_id: "role-emp" });
+    setShowAddEmp(false);
+    setAdminFeedback(isAr ? "تمت إضافة الموظف وتفعيل حسابه بنجاح" : "Employee created & activated");
     loadAdmin();
   }
 
@@ -546,18 +602,40 @@ export function GovernanceModule({
   }
 
   // 7. EMPLOYEES, DEPARTMENTS, ROLES & SETTINGS
+  const canAdmin = hasPerm(user, "admin.manage");
+  const pendingList = adminData.pendingRegistrations || [];
+
   return (
     <div className="space-y-5">
-      <h1 className="text-xl font-bold flex items-center gap-2">
-        {activeSection === "roles" ? <Shield className="w-5 h-5 text-[#38BDF8]" /> : activeSection === "settings" ? <Settings className="w-5 h-5 text-[#38BDF8]" /> : <Users className="w-5 h-5 text-[#38BDF8]" />}
-        <span>
-          {activeSection === "roles"
-            ? isAr ? "الأدوار ومصفوفة الصلاحيات (RBAC)" : "Roles & Permissions Matrix"
-            : activeSection === "settings"
-            ? isAr ? "إعدادات النظام والبيئة" : "System Settings"
-            : isAr ? "الموظفون والأقسام ومراقبة ضغط العمل" : "Employees, Departments & Workload Monitor"}
-        </span>
-      </h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-xl font-bold flex items-center gap-2">
+          {activeSection === "roles" ? <Shield className="w-5 h-5 text-[#38BDF8]" /> : activeSection === "settings" ? <Settings className="w-5 h-5 text-[#38BDF8]" /> : <Users className="w-5 h-5 text-[#38BDF8]" />}
+          <span>
+            {activeSection === "roles"
+              ? isAr ? "إدارة الأدوار والصلاحيات (RBAC)" : "Roles & Permissions Management"
+              : activeSection === "settings"
+              ? isAr ? "إعدادات النظام والبيئة" : "System Settings"
+              : isAr ? "الموظفون وطلبات الانضمام بالـ Gmail" : "Employees & Gmail Approvals"}
+          </span>
+        </h1>
+        {canAdmin && activeSection !== "settings" && (
+          <div className="flex items-center gap-2">
+            <button onClick={loadAdmin} className="szx-btn-ghost text-xs">
+              {isAr ? "تحديث الطلبات" : "Refresh"}
+            </button>
+            <button onClick={() => setShowAddEmp(!showAddEmp)} className="szx-btn-primary text-xs flex items-center gap-1">
+              <Plus className="w-3.5 h-3.5" />
+              <span>{isAr ? "إضافة موظف جديد" : "Add Employee"}</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {adminFeedback && (
+        <div className="p-3 rounded-md bg-[#38BDF8]/15 border border-[#38BDF8]/40 text-xs text-[#38BDF8]">
+          {adminFeedback}
+        </div>
+      )}
 
       {/* Live Supabase <-> Vercel Connection Diagnostics */}
       {supabaseHealth && (
@@ -571,83 +649,181 @@ export function GovernanceModule({
                 supabaseHealth.connected ? "bg-[#22C55E]/15 text-[#22C55E]" : "bg-[#F59E0B]/15 text-[#F59E0B]"
               }`}
             >
-              {supabaseHealth.connected ? "CONNECTED" : "SQLITE FALLBACK (ENV MISSING)"}
+              {supabaseHealth.connected ? "CONNECTED • RLS ACTIVE" : "SQLITE FALLBACK (ENV MISSING)"}
             </span>
           </div>
           <p className="text-[#CBD5E1]">{String(supabaseHealth.migrationHint || supabaseHealth.message || "")}</p>
         </div>
       )}
 
-      {/* Pending Gmail Registration Approvals (CEO Mostafa Halel & CMO/CTO Ahmed Mohamady) */}
-      {hasPerm(user, "admin.manage") && adminData.pendingRegistrations && adminData.pendingRegistrations.length > 0 && (
-        <div className="szx-card p-4 space-y-3 border-[#38BDF8]/50">
-          <h2 className="text-sm font-bold text-[#38BDF8]">
-            {isAr
-              ? `طلبات تسجيل بالـ Gmail بانتظار موافقتك (${adminData.pendingRegistrations.length})`
-              : `Pending Gmail Registrations Awaiting Approval (${adminData.pendingRegistrations.length})`}
-          </h2>
-          <div className="space-y-2">
-            {adminData.pendingRegistrations.map((req) => {
-              const rid = String(req.id);
-              return (
-                <div key={rid} className="szx-elevated p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                  <div>
-                    <div className="font-bold">{String(req.full_name)}</div>
-                    <div className="text-[#38BDF8]" dir="ltr">{String(req.email)}</div>
-                    <div className="text-[10px] text-[#64748B]">{String(req.job_title)} • {String(req.created_at)}</div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={approvalRole[rid] || "role-emp"}
-                      onChange={(e) => setApprovalRole({ ...approvalRole, [rid]: e.target.value })}
-                      className="szx-input py-1 text-xs"
-                    >
-                      {adminData.roles.map((r) => (
-                        <option key={String(r.id)} value={String(r.id)}>
-                          {isAr ? String(r.name_ar) : String(r.name)}
-                        </option>
-                      ))}
-                    </select>
-                    <button onClick={() => handleUserApproval(rid, true)} className="szx-btn-primary py-1 text-xs">
-                      {isAr ? "موافقة وتفعيل" : "Approve"}
-                    </button>
-                    <button onClick={() => handleUserApproval(rid, false)} className="szx-btn-ghost py-1 text-xs text-[#EF4444]">
-                      {isAr ? "رفض" : "Reject"}
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+      {/* Direct Add Employee Form */}
+      {showAddEmp && canAdmin && (
+        <form onSubmit={handleCreateEmployee} className="szx-card p-4 grid md:grid-cols-5 gap-3 text-xs">
+          <input
+            value={newEmp.full_name}
+            onChange={(e) => setNewEmp({ ...newEmp, full_name: e.target.value })}
+            placeholder={isAr ? "الاسم الكامل *" : "Full Name *"}
+            className="szx-input"
+            required
+          />
+          <input
+            type="email"
+            value={newEmp.email}
+            onChange={(e) => setNewEmp({ ...newEmp, email: e.target.value })}
+            placeholder="member@gmail.com *"
+            className="szx-input text-left"
+            dir="ltr"
+            required
+          />
+          <input
+            value={newEmp.job_title}
+            onChange={(e) => setNewEmp({ ...newEmp, job_title: e.target.value })}
+            placeholder={isAr ? "المسمى الوظيفي" : "Job Title"}
+            className="szx-input"
+          />
+          <select
+            value={newEmp.role_id}
+            onChange={(e) => setNewEmp({ ...newEmp, role_id: e.target.value })}
+            className="szx-input"
+          >
+            {adminData.roles.map((r) => (
+              <option key={String(r.id)} value={String(r.id)}>
+                {isAr ? String(r.name_ar) : String(r.name)}
+              </option>
+            ))}
+          </select>
+          <button type="submit" className="szx-btn-primary text-xs">
+            {isAr ? "إنشاء وتفعيل الحساب" : "Create & Activate"}
+          </button>
+        </form>
+      )}
+
+      {/* ALWAYS-VISIBLE Pending Gmail Registration Approvals Panel */}
+      {canAdmin && (
+        <div className="szx-card p-4 space-y-3 border-[#38BDF8]/40">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-[#38BDF8]">
+              {isAr
+                ? `طلبات تسجيل الدخول بالـ Gmail بانتظار الموافقة (${pendingList.length})`
+                : `Pending Gmail Sign-Up Requests (${pendingList.length})`}
+            </h2>
+            <span className="text-[11px] text-[#64748B]">
+              {isAr ? "أي موظف يسجل من شاشة الدخول بالـ Gmail يظهر هنا للموافقة وتحديد صلاحياته" : "New @gmail.com registrations appear here for approval"}
+            </span>
           </div>
+
+          {pendingList.length === 0 ? (
+            <div className="szx-elevated p-3 text-xs text-[#94A3B8]">
+              {isAr
+                ? "لا توجد طلبات انضمام معلقة حالياً. عندما يسجل أي شخص جديد عبر تبويب (تسجيل جديد بالـ Gmail) في شاشة الدخول سيظهر طلبه هنا فوراً."
+                : "No pending requests right now. New Gmail sign-ups from the login screen will appear here immediately."}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {pendingList.map((req) => {
+                const rid = String(req.id);
+                return (
+                  <div key={rid} className="szx-elevated p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-bold">{String(req.full_name)}</div>
+                      <div className="text-[#38BDF8]" dir="ltr">{String(req.email)}</div>
+                      <div className="text-[10px] text-[#64748B]">{String(req.job_title)} • {String(req.created_at)}</div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select
+                        value={approvalRole[rid] || "role-emp"}
+                        onChange={(e) => setApprovalRole({ ...approvalRole, [rid]: e.target.value })}
+                        className="szx-input py-1 text-xs"
+                      >
+                        {adminData.roles.map((r) => (
+                          <option key={String(r.id)} value={String(r.id)}>
+                            {isAr ? String(r.name_ar) : String(r.name)}
+                          </option>
+                        ))}
+                      </select>
+                      <button onClick={() => handleUserApproval(rid, true)} className="szx-btn-primary py-1 text-xs">
+                        {isAr ? "موافقة وتفعيل" : "Approve"}
+                      </button>
+                      <button onClick={() => handleUserApproval(rid, false)} className="szx-btn-ghost py-1 text-xs text-[#EF4444]">
+                        {isAr ? "رفض" : "Reject"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
+      {/* Active Employees + Interactive Role Editor + Remove Employee */}
       <div className="grid md:grid-cols-2 xl:grid-cols-3 gap-3">
         {adminData.employees.map((e) => {
-          const roles = (e.roles as Array<{ name: string; name_ar: string }>) || [];
+          const empId = String(e.id);
+          const empRoles = (e.roles as Array<{ role_id: string; name: string; name_ar: string }>) || [];
+          const isSelf = empId === user.id;
           const overloaded = Boolean(e.overloaded);
           return (
-            <div key={String(e.id)} className="szx-card p-4 space-y-2 text-xs">
-              <div className="flex items-start justify-between">
+            <div key={empId} className="szx-card p-4 space-y-2.5 text-xs">
+              <div className="flex items-start justify-between gap-2">
                 <div>
                   <h2 className="font-bold text-sm">{isAr ? String(e.full_name_ar) : String(e.full_name)}</h2>
                   <div className="text-[#94A3B8]">{isAr ? String(e.job_title_ar) : String(e.job_title)}</div>
-                  <div className="text-[10px] text-[#64748B]" dir="ltr">{String(e.email)}</div>
+                  <div className="text-[10px] text-[#38BDF8] mt-0.5" dir="ltr">{String(e.email)}</div>
                 </div>
-                {overloaded && (
-                  <span className="px-2 py-0.5 rounded bg-[#EF4444]/15 text-[#EF4444] text-[10px] flex items-center gap-1">
-                    <AlertTriangle className="w-3 h-3" /> Overload
-                  </span>
-                )}
+                <div className="flex items-center gap-1.5">
+                  {overloaded && (
+                    <span className="px-2 py-0.5 rounded bg-[#EF4444]/15 text-[#EF4444] text-[10px] flex items-center gap-1">
+                      <AlertTriangle className="w-3 h-3" /> Overload
+                    </span>
+                  )}
+                  {canAdmin && !isSelf && (
+                    <button
+                      onClick={() => handleRemoveEmployee(empId)}
+                      className="px-2 py-1 rounded bg-[#EF4444]/15 text-[#EF4444] hover:bg-[#EF4444]/25 text-[10px] font-semibold cursor-pointer"
+                    >
+                      {isAr ? "حذف الموظف" : "Remove"}
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1">
-                {roles.map((r) => (
-                  <span key={r.name} className="px-2 py-0.5 rounded bg-[#38BDF8]/15 text-[#38BDF8] text-[10px]">
-                    {r.name}
-                  </span>
-                ))}
+
+              {/* Interactive Role Chips for CEO / CMO-CTO */}
+              <div className="space-y-1.5">
+                <div className="text-[10px] text-[#64748B]">
+                  {canAdmin && !isSelf
+                    ? isAr ? "اضغط على أي دور لإضافته أو سحبه:" : "Click any role to grant/revoke:"
+                    : isAr ? "الأدوار الحالية:" : "Assigned Roles:"}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {canAdmin && !isSelf
+                    ? adminData.roles.map((r) => {
+                        const rId = String(r.id);
+                        const activeRole = empRoles.some((er) => er.role_id === rId || er.name === r.name);
+                        return (
+                          <button
+                            key={rId}
+                            type="button"
+                            onClick={() => handleToggleRole(empId, rId, activeRole)}
+                            className={`px-2 py-0.5 rounded text-[10px] transition cursor-pointer border ${
+                              activeRole
+                                ? "bg-[#38BDF8] text-[#0B1220] border-[#38BDF8] font-bold"
+                                : "bg-[#172033] text-[#94A3B8] border-[#1F2A40] hover:border-[#38BDF8]/50"
+                            }`}
+                          >
+                            {activeRole ? "✓ " : "+ "}
+                            {String(r.name)}
+                          </button>
+                        );
+                      })
+                    : empRoles.map((r) => (
+                        <span key={r.name} className="px-2 py-0.5 rounded bg-[#38BDF8]/15 text-[#38BDF8] text-[10px] font-semibold">
+                          {r.name}
+                        </span>
+                      ))}
+                </div>
               </div>
-              <p className="text-[11px] text-[#94A3B8]">{String(e.responsibilities || "")}</p>
+
               <div className="pt-2 border-t border-[#1F2A40] flex justify-between text-[11px] text-[#64748B]">
                 <span>Tasks: {String(e.activeTasksCount)}</span>
                 <span>Workload: {String(e.assignedHours)}h / {String(e.weekly_capacity_hours)}h</span>
@@ -656,6 +832,29 @@ export function GovernanceModule({
           );
         })}
       </div>
+
+      {/* Role Permissions Reference Table on Roles Tab */}
+      {activeSection === "roles" && adminData.rolePermissions && (
+        <div className="szx-card p-4 space-y-3">
+          <h2 className="text-sm font-bold text-[#38BDF8]">
+            {isAr ? "مصفوفة الصلاحيات التفصيلية لكل دور" : "Detailed Permissions Matrix by Role"}
+          </h2>
+          <div className="grid md:grid-cols-2 gap-3 text-xs">
+            {Object.entries(adminData.rolePermissions).map(([roleKey, perms]) => (
+              <div key={roleKey} className="szx-elevated p-3 space-y-1.5">
+                <div className="font-bold uppercase text-[#38BDF8]">{roleKey} ({perms.length})</div>
+                <div className="flex flex-wrap gap-1">
+                  {perms.map((p) => (
+                    <span key={p} className="px-1.5 py-0.5 rounded bg-[#0B1220] text-[#CBD5E1] text-[10px]">
+                      {p}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
