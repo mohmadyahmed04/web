@@ -35,11 +35,13 @@ export async function GET() {
     }
 
     const { error: orgErr } = await supabase.from("organizations").select("id").limit(1);
-    const migrationsApplied = !orgErr;
+    const rlsProtected = orgErr?.code === "42501";
+    const migrationsApplied = !orgErr || rlsProtected;
 
     return NextResponse.json({
       connected: true,
       migrationsApplied,
+      rlsProtected,
       projectHost: url ? new URL(url).host : null,
       keyFormat: publicKey?.startsWith("sb_publishable_") ? "sb_publishable" : "jwt_anon",
       mode: migrationsApplied ? "supabase_ready" : "supabase_connected_pending_migrations",
@@ -49,9 +51,11 @@ export async function GET() {
         SUPABASE_SERVICE_ROLE_KEY: hasServiceRole,
         POSTGRES_URL: hasPostgresUrl,
       },
-      migrationHint: migrationsApplied
+      migrationHint: rlsProtected
+        ? "Supabase connected, schema tables exist, and Zero-Trust RLS is actively blocking anonymous reads (42501)."
+        : migrationsApplied
         ? "Supabase connected and schema tables verified."
-        : `Supabase reachable (${orgErr.message}). Run supabase/migrations/001 through 005 in Supabase SQL Editor.`,
+        : `Supabase reachable (${orgErr?.message}). Run supabase/migrations/001 through 005 in Supabase SQL Editor.`,
     });
   } catch (err) {
     return NextResponse.json(
